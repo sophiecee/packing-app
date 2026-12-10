@@ -118,7 +118,7 @@ const CloudOff = (p) => <LucideIcon name="CloudOff" {...p} />;
 /* Bumped whenever the file changes, and shown next to "Synced" in the header
    — so "is my phone actually running the new version?" is answerable at a
    glance instead of by guesswork. */
-const BUILD = "b31";
+const BUILD = "b33";
 
 const DEFAULT_ROOMS = [
   "Kitchen", "Fridge / Freezer", "Bathroom", "Medicine Cabinet",
@@ -658,15 +658,20 @@ async function draftItemsSectioned(params, onProgress) {
       ? `\n\nALREADY SUGGESTED by earlier sections — do NOT repeat any of these:\n${collected.map((i) => i.name).join(", ")}`
       : "";
 
+    const libraryBlock = params.libraryNames?.length
+      ? `\n\nTHE FAMILY'S ITEM LIBRARY — everything they own and have packed before, one entry each:\n${params.libraryNames.join(" | ")}\n\nRULES FOR NAMES: choose items FROM THIS LIBRARY, copying the name EXACTLY as written. Do not reword, merge, split or rename library items. Only if something genuinely essential for this trip has no equivalent anywhere in the library, you may add it with nw:true — keep those rare.`
+      : "";
+
     const prompt = `You help a family pack for holidays. Two adults, two children with complex needs and medical requirements.
 
-${context}
+${context}${libraryBlock}
 
 YOUR SECTION THIS TIME: ${section.label}
 ${section.brief}${already}
 
 Cover this section thoroughly. Return ONLY a JSON array, no prose, no fences. Up to ${section.max} objects. Compact keys:
-n = item name (short)
+n = item name (exact library name where one exists)
+nw = true only for an item NOT in the library
 r = source room, ONLY from: ${rooms.join(", ")}
 b = target bag, ONLY from: ${bags.join(", ")}
 q = quantity (number)
@@ -682,15 +687,34 @@ x = short note, only where it genuinely helps. Empty string otherwise.`;
         const key = norm(name);
         if (seen.has(key)) return; // section overlap, keep the first
         seen.add(key);
-        collected.push({
-          name,
-          room_source: o.r || rooms[0],
-          assigned_bag: o.b || bags[0],
-          quantity: Number(o.q) || 1,
-          is_prescription: !!o.p,
-          last_minute: !!o.l,
-          notes_or_special_instructions: o.x || "",
-        });
+        /* A library pick takes its room, bag and tags from the library record,
+           not the AI's guess — the library is the source of truth. Anything
+           that doesn't match a library name is a new suggestion, whatever
+           the AI claimed. */
+        const lib = params.libraryByKey?.get(key);
+        if (lib) {
+          collected.push({
+            name: (lib.name || "").trim(),
+            room_source: lib.room_source || rooms[0],
+            assigned_bag: lib.assigned_bag || bags[0],
+            quantity: Number(o.q) || lib.quantity || 1,
+            is_prescription: !!lib.is_prescription,
+            last_minute: !!lib.last_minute,
+            notes_or_special_instructions: lib.notes_or_special_instructions || "",
+            fromLibrary: true,
+          });
+        } else {
+          collected.push({
+            name,
+            room_source: o.r || rooms[0],
+            assigned_bag: o.b || bags[0],
+            quantity: Number(o.q) || 1,
+            is_prescription: !!o.p,
+            last_minute: !!o.l,
+            notes_or_special_instructions: o.x || "",
+            fromLibrary: !params.libraryByKey, // no library yet (first trip) -> treat as normal
+          });
+        }
       });
     } catch (e) {
       failures.push(section.label);
@@ -1246,6 +1270,19 @@ function App() {
       seenThisBatch.add(key);
       toAdd.push(r);
     });
+    /* A record "kept in the library" has no trip (trip_id null). Adding that
+       item to a trip moves the parked record onto the trip rather than
+       creating a second copy, so the library stays one-row-per-thing. */
+    const parkedByKey = new Map(items.filter((i) => !i.trip_id).map((i) => [norm(i.name), i]));
+    const reuse = [];
+    for (let k = toAdd.length - 1; k >= 0; k--) {
+      const p = parkedByKey.get(norm(toAdd[k].name));
+      if (p) { reuse.push({ parked: p, row: toAdd[k] }); toAdd.splice(k, 1); parkedByKey.delete(norm(p.name)); }
+    }
+    for (const { parked, row } of reuse) {
+      const { id: _ignore, ...fields } = row;
+      await patch("items", parked.id, { ...fields, trip_id: tripId, is_packed: false });
+    }
     if (toAdd.length) {
       await add("items", toAdd.map((r) => ({
         trip_id: tripId, is_packed: false, quantity: 1, notes_or_special_instructions: "",
@@ -1590,7 +1627,9 @@ function App() {
         onAddBag={(name) => savePlaces({ bags: [...bags, name] })}
         onClose={() => setEditing(null)}
         onSave={(p) => { patch("items", editing.id, p); setEditing(null); }}
-        onDelete={() => { drop("items", editing.id); setEditing(null); }} />
+        isOnlyCopy={!!editing && !items.some((i) => i.id !== editing.id && norm(i.name) === norm(editing.name))}
+        onDelete={() => { drop("items", editing.id); setEditing(null); }}
+        onKeepInLibrary={() => { patch("items", editing.id, { trip_id: null, is_packed: false }); setEditing(null); }} />
 
       <AddItemSheet open={sheet === "add"} rooms={rooms} bags={bags} packers={packers} items={liveItems}
         onPasteList={() => setSheet("import")}
@@ -2390,9 +2429,10 @@ function MissedJobsBox({ trip, tasks, onAddMissedJob, onDeleteTask }) {
 
 /* ------------------------------ sheets ------------------------------ */
 
-function EditItemSheet({ item, rooms, bags, packers, onAddRoom, onAddBag, onClose, onSave, onDelete }) {
+function EditItemSheet({ item, rooms, bags, packers, onAddRoom, onAddBag, onClose, onSave, onDelete, isOnlyCopy, onKeepInLibrary }) {
   const [d, setD] = useState(item);
-  useEffect(() => setD(item), [item]);
+  const [askRemove, setAskRemove] = useState(false);
+  useEffect(() => { setD(item); setAskRemove(false); }, [item]);
   if (!item || !d) return null;
   const set = (k) => (e) => setD({ ...d, [k]: e.target.value });
   const Toggle = ({ on, onClick, Icon, label, tone }) => (
@@ -2445,7 +2485,19 @@ function EditItemSheet({ item, rooms, bags, packers, onAddRoom, onAddBag, onClos
         notes_or_special_instructions: d.notes_or_special_instructions, packer: d.packer,
         is_flagged: d.is_flagged, flag_note: d.flag_note, is_prescription: d.is_prescription, last_minute: d.last_minute,
       })} className={`${btn} w-full bg-slate-900 py-4 text-white`}>Save changes</button>
-      <button onClick={onDelete} className={`${btn} mt-3 w-full border-2 border-red-200 bg-white text-red-700`}><Trash2 size={16} /> Remove from list</button>
+      {!askRemove ? (
+        <button onClick={() => (isOnlyCopy ? setAskRemove(true) : onDelete())} className={`${btn} mt-3 w-full border-2 border-red-200 bg-white text-red-700`}><Trash2 size={16} /> Remove from list</button>
+      ) : (
+        <div className="mt-3 rounded-xl border-2 border-amber-300 bg-amber-50 p-3">
+          <p className="mb-1 text-sm font-bold text-amber-900">This is the only copy</p>
+          <p className="mb-3 text-xs text-amber-800">It isn't on any other trip, so removing it completely also takes it out of the library.</p>
+          <div className="grid grid-cols-1 gap-2">
+            <button onClick={onKeepInLibrary} className={`${btn} border-2 border-teal-700 bg-white text-teal-800`}>Keep in library</button>
+            <button onClick={onDelete} className={`${btn} border-2 border-red-300 bg-white text-red-700`}>Remove completely</button>
+            <button onClick={() => setAskRemove(false)} className={`${btn} border-2 border-slate-300 bg-white`}>Cancel</button>
+          </div>
+        </div>
+      )}
     </Sheet>
   );
 }
@@ -2890,76 +2942,202 @@ function ImportSheet({ open, rooms, bags, activeTrip, onClose, onImport, onImpor
   );
 }
 
+/* b33: a new trip starts from the most similar past trip. Everything from that
+   trip goes onto the list; the AI then reviews it in ONE short request,
+   suggesting things to leave out and things to add — from the library first,
+   new ideas only when nothing in the library fits. Nothing is changed without
+   the person ticking it. If the AI fails, the review still works: you just get
+   the past trip's list unchanged. */
+const TRIP_MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+
+function tripSimilarity(f, t) {
+  let s = 0;
+  const mi = TRIP_MONTHS.indexOf(f.month), ti = TRIP_MONTHS.indexOf(t.month);
+  if (mi >= 0 && ti >= 0) { const d = Math.abs(mi - ti); s += 3 - Math.min(d, 12 - d) / 2; }
+  s += Math.max(0, 3 - Math.abs((Number(f.days) || 0) - (Number(t.days) || 0)));
+  if (f.transport === t.transport) s += 3;
+  if (f.accommodation && f.accommodation === t.accommodation) s += 3;
+  if (!!f.international === !!t.international) s += 2;
+  if (!!f.nights_en_route === !!t.nights_en_route) s += 1;
+  return s;
+}
+
+async function reviewTripDraft({ f, baseTrip, baseNames, baseJobs, libraryNames, history }) {
+  const prompt = `You help a family pack. Two adults, two children with complex needs.
+
+THIS TRIP:
+- ${f.month}, ${f.days} night(s) (${Number(f.days) + 1} days of consumables), by ${f.transport}
+- Staying: ${f.accommodation}${f.provides ? ` — the accommodation provides: ${f.provides}` : ""}
+- Who's going: ${f.who || "all four"}
+- ${f.international ? "International" : "Domestic"}; ${f.nights_en_route ? `${f.nights_en_route} night(s) en route` : "no overnight stops en route"}
+- Plans, activities, anything unusual: ${f.plans || "nothing noted"}
+- Children's needs: ${f.needs || "not specified"}
+
+STARTING POINT: the list from a similar past trip, "${baseTrip.name}" (${baseTrip.month}, ${baseTrip.days} nights, ${baseTrip.transport}, ${baseTrip.accommodation || "accommodation unknown"}):
+ITEMS: ${baseNames.join(" | ") || "none"}
+JOBS: ${baseJobs.join(" | ") || "none"}
+
+FAMILY ITEM LIBRARY (everything they own): ${libraryNames.join(" | ")}
+
+OTHER PAST TRIPS, for context:
+${history || "none"}
+
+Review the starting point for THIS trip. Suggest only real differences — don't restate the list.
+Return ONLY a JSON array, no prose. Each object: k = kind, n = name, w = very short reason.
+k values:
+"ri" = remove an item from the starting list (n copied exactly from ITEMS)
+"ai" = add an item — choose FROM THE LIBRARY and copy the name exactly. Only if nothing in the library fits, add a new item and set nw:true
+"rj" = remove a job (n copied exactly from JOBS)
+"aj" = add a job; also set j = "sort", "buy" or "leaving"
+Max 12 of each kind. Fewer is fine.`;
+  return callClaude(prompt, 2000);
+}
+
 function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms, bags, onCreate }) {
   const [f, setF] = useState({
-    name: "", month: "August", days: 7, transport: "Car",
+    name: "", month: TRIP_MONTHS[new Date().getMonth()], days: 2, transport: "Car",
     accommodation: "Self-catering", international: false, nights_en_route: 0,
+    who: "All four of us", provides: "", plans: "",
     needs: "S: PEG fed, wheelchair user, puree and limited finger foods, smoothie only for drinks, osmotic and stimulant laxatives, suppositories, PEG kit including extension tubes. F: sound sensitive, ear defenders, chewy necklace.",
   });
+  const [baseId, setBaseId] = useState("");
+  const [baseTouched, setBaseTouched] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-  const [progress, setProgress] = useState("");
-  const [draft, setDraft] = useState(null);
-  const [picked, setPicked] = useState({});
-  const [partialNote, setPartialNote] = useState("");
-  const [carryJobs, setCarryJobs] = useState(true);
-  const [carryMissed, setCarryMissed] = useState(true);
+  const [aiNote, setAiNote] = useState("");
+  const [review, setReview] = useState(null);
+  const [pick, setPick] = useState({});
+  const [showRest, setShowRest] = useState(false);
 
-  /* Jobs from the most recently created trip — insurance, the cat sitter,
-     assistance bookings — nearly all of which recur every time. */
-  const lastTripJobs = useMemo(() => {
-    const sorted = [...trips].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
-    const last = sorted[0];
-    if (!last) return [];
-    return (tasks || []).filter((t) => t.trip_id === last.id);
-  }, [trips, tasks]);
-
-  /* Things they wished they'd packed last time — the whole point of recording
-     them is that they turn up here, on the next trip, rather than being a note
-     nobody rereads. */
-  const lastTripMissedItems = useMemo(() => {
-    const sorted = [...trips].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
-    const last = sorted[0];
-    if (!last) return [];
-    return (items || []).filter((i) => i.trip_id === last.id && i.was_missed);
-  }, [trips, items]);
-  const lastTripName = useMemo(() => {
-    const sorted = [...trips].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
-    return sorted[0]?.name || "";
-  }, [trips]);
-  useEffect(() => { if (open) { setDraft(null); setErr(""); setPicked({}); setProgress(""); setPartialNote(""); } }, [open]);
+  const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
-  const history = useMemo(() => historyText(trips, items), [trips, items]);
+  const sortedTrips = useMemo(() => [...trips].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || ""))), [trips]);
+  const ranked = useMemo(() => sortedTrips.map((t, idx) => ({ t, score: tripSimilarity(f, t) - idx * 0.05 })).sort((a, b) => b.score - a.score), [sortedTrips, f]);
+  const suggestedBase = ranked[0]?.t;
+  const baseTrip = trips.find((t) => t.id === (baseTouched ? baseId : suggestedBase?.id)) || null;
 
-  const generate = async () => {
-    setLoading(true); setErr(""); setPartialNote(""); setProgress("Starting…");
-    try {
-      const { items: drafted, failures } = await draftItemsSectioned(
-        { ...f, history, rooms, bags, nightsEnRoute: f.nights_en_route },
-        setProgress
-      );
-      const normName = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-      const rows = drafted.filter((r) => !(archivedNames && archivedNames.has(normName(r.name))));
-      setDraft(rows);
-      setPicked(Object.fromEntries(rows.map((_, i) => [i, true])));
-      if (failures.length) {
-        setPartialNote(`Couldn't complete: ${failures.join(", ")}. Everything else came through — you can add the rest from a past trip.`);
+  useEffect(() => { if (open) { setReview(null); setPick({}); setAiNote(""); setBaseTouched(false); setShowRest(false); } }, [open]);
+
+  const libraryByKey = useMemo(() => {
+    const m = new Map();
+    (items || []).forEach((it) => { const k = norm(it.name); if (k && !(archivedNames && archivedNames.has(k))) m.set(k, it); });
+    return m;
+  }, [items, archivedNames]);
+  const libraryNames = useMemo(() => [...new Set([...libraryByKey.values()].map((it) => (it.name || "").trim()))].sort((a, b) => a.localeCompare(b)), [libraryByKey]);
+
+  const toRow = (it, extra = {}) => ({
+    name: (it.name || "").trim(), room_source: it.room_source || rooms[0], assigned_bag: it.assigned_bag || bags[0],
+    quantity: it.quantity || 1, is_prescription: !!it.is_prescription, last_minute: !!it.last_minute,
+    notes_or_special_instructions: it.notes_or_special_instructions || "", ...extra,
+  });
+
+  const build = async (useAI) => {
+    if (!baseTrip) return;
+    setLoading(true); setAiNote("");
+    /* Base items: everything on the chosen trip, deduped, archived left out. */
+    const seen = new Set();
+    const baseItems = [];
+    (items || []).filter((i) => i.trip_id === baseTrip.id).forEach((i) => {
+      const k = norm(i.name);
+      if (!k || seen.has(k) || (archivedNames && archivedNames.has(k))) return;
+      seen.add(k); baseItems.push({ key: k, row: toRow(libraryByKey.get(k) || i, { quantity: i.quantity || 1 }), why: "" });
+    });
+    /* Wished-we'd-packed from the base trip AND the most recent trip. */
+    const wished = [];
+    const wishTrips = [baseTrip.id, sortedTrips[0]?.id].filter(Boolean);
+    (items || []).filter((i) => wishTrips.includes(i.trip_id) && i.was_missed).forEach((i) => {
+      const k = norm(i.name);
+      if (!k || seen.has(k) || (archivedNames && archivedNames.has(k))) return;
+      seen.add(k); wished.push({ key: k, row: toRow(i, { was_missed: false }) });
+    });
+    const baseJobs = (tasks || []).filter((t) => t.trip_id === baseTrip.id).map((t) => ({ key: norm(t.title), job: t, why: "" }));
+
+    const r = { baseItems, wished, baseJobs, addLib: [], addNew: [], addJobs: [] };
+    if (useAI) {
+      try {
+        const out = await reviewTripDraft({ f, baseTrip, baseNames: baseItems.map((b) => b.row.name), baseJobs: baseJobs.map((j) => j.job.title), libraryNames, history: historyText(sortedTrips.filter((t) => t.id !== baseTrip.id).slice(0, 4), items) });
+        const addedKeys = new Set(seen);
+        (out || []).forEach((o) => {
+          const k = norm(o.n); const why = String(o.w || "").slice(0, 120);
+          if (!k) return;
+          if (o.k === "ri") { const b = baseItems.find((x) => x.key === k); if (b) b.why = why || "suggested to leave out"; }
+          else if (o.k === "rj") { const j = baseJobs.find((x) => x.key === k); if (j) j.why = why || "suggested to drop"; }
+          else if (o.k === "ai" && !addedKeys.has(k) && !(archivedNames && archivedNames.has(k))) {
+            addedKeys.add(k);
+            const lib = libraryByKey.get(k);
+            if (lib) r.addLib.push({ key: k, row: toRow(lib), why });
+            else r.addNew.push({ key: k, row: toRow({ name: String(o.n).slice(0, 80) }), why });
+          } else if (o.k === "aj" && !baseJobs.some((x) => x.key === k) && !r.addJobs.some((x) => x.key === k)) {
+            r.addJobs.push({ key: k, job: { kind: ["sort", "buy", "leaving"].includes(o.j) ? o.j : "sort", title: String(o.n).slice(0, 90), notes: "", packer: "Either of us" }, why });
+          }
+        });
+      } catch (e) {
+        setAiNote(`The AI review didn't come through (${e.message.split("\n")[0]}). You've got the ${baseTrip.name} list as it was — you can still go ahead.`);
       }
-    } catch (e) { setErr(e.message); }
-    setProgress("");
-    setLoading(false);
+    }
+    /* Default ticks: base items on unless flagged for removal; library adds on;
+       new ideas off; wished on; base jobs on unless flagged; new jobs off. */
+    const p = {};
+    baseItems.forEach((b) => { p["b:" + b.key] = !b.why; });
+    r.addLib.forEach((b) => { p["l:" + b.key] = true; });
+    r.addNew.forEach((b) => { p["n:" + b.key] = false; });
+    wished.forEach((b) => { p["w:" + b.key] = true; });
+    baseJobs.forEach((j, i) => { p["j:" + i] = !j.why; });
+    r.addJobs.forEach((j, i) => { p["aj:" + i] = false; });
+    setPick(p); setReview(r); setLoading(false);
   };
-  const chosen = draft ? draft.filter((_, i) => picked[i]) : [];
+
+  const fullNotes = [f.needs, f.who && `Who's going: ${f.who}`, f.provides && `Accommodation provides: ${f.provides}`, f.plans && `Plans: ${f.plans}`].filter(Boolean).join("\n\n");
+  const tripFields = { name: f.name || `${f.month} trip`, month: f.month, days: f.days, transport: f.transport, accommodation: f.accommodation, international: f.international, nights_en_route: f.nights_en_route, notes: fullNotes };
+
+  const create = () => {
+    const r = review;
+    const chosen = [
+      ...r.baseItems.filter((b) => pick["b:" + b.key]).map((b) => b.row),
+      ...r.addLib.filter((b) => pick["l:" + b.key]).map((b) => b.row),
+      ...r.addNew.filter((b) => pick["n:" + b.key]).map((b) => b.row),
+      ...r.wished.filter((b) => pick["w:" + b.key]).map((b) => b.row),
+    ];
+    const jobs = [
+      ...r.baseJobs.filter((_, i) => pick["j:" + i]).map((j) => j.job),
+      ...r.addJobs.filter((_, i) => pick["aj:" + i]).map((j) => j.job),
+    ];
+    onCreate(tripFields, chosen, jobs, []);
+  };
+
+  const Row = ({ k, title, sub, why, tone }) => (
+    <li>
+      <button onClick={() => setPick({ ...pick, [k]: !pick[k] })}
+        className={`flex w-full items-center gap-2 rounded-lg border-2 px-2 py-2 text-left ${pick[k] ? "border-teal-600 bg-white" : "border-slate-200 bg-slate-100"}`}>
+        <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 ${pick[k] ? "border-teal-600 bg-teal-600 text-white" : "border-slate-300"}`}>
+          {pick[k] && <Check size={12} strokeWidth={3} />}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className={`block text-sm font-semibold ${pick[k] ? "" : "text-slate-500"}`}>{title}</span>
+          {sub && <span className="block text-xs uppercase tracking-wide text-slate-400">{sub}</span>}
+          {why && <span className={`block text-xs font-semibold ${tone || "text-amber-700"}`}>{why}</span>}
+        </span>
+      </button>
+    </li>
+  );
+  const H = ({ children, note }) => (
+    <div className="mb-1.5 mt-5">
+      <p className="text-sm font-bold text-teal-800">{children}</p>
+      {note && <p className="text-xs text-slate-500">{note}</p>}
+    </div>
+  );
+  const itemSub = (row) => `${row.room_source} → ${row.assigned_bag}${row.quantity > 1 ? ` · ×${row.quantity}` : ""}`;
+  const count = review ? Object.entries(pick).filter(([k, v]) => v && !k.startsWith("j:") && !k.startsWith("aj:")).length : 0;
+  const jobCount = review ? Object.entries(pick).filter(([k, v]) => v && (k.startsWith("j:") || k.startsWith("aj:"))).length : 0;
 
   return (
     <Sheet open={open} title="New trip" onClose={onClose}>
-      {!draft ? (
+      {!review ? (
         <>
           <Field label="Trip name"><input className={inputCls} value={f.name} onChange={set("name")} placeholder="Half-term by the sea" /></Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Month">
               <select className={inputCls} value={f.month} onChange={set("month")}>
-                {["January","February","March","April","May","June","July","August","September","October","November","December"].map((m) => <option key={m}>{m}</option>)}
+                {TRIP_MONTHS.map((m) => <option key={m}>{m}</option>)}
               </select>
             </Field>
             <Field label="Nights away"><QuantityInput value={f.days} onChange={(n) => setF({ ...f, days: n })} /></Field>
@@ -2974,89 +3152,111 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
               {["Self-catering", "Hotel", "With relatives", "With friends", "Camping", "Mixed"].map((a) => <option key={a}>{a}</option>)}
             </select>
           </Field>
+          <Field label="What the accommodation provides">
+            <input className={inputCls} value={f.provides} onChange={set("provides")} placeholder="e.g. cot, high chair, towels, washing machine" />
+          </Field>
+          <Field label="Who's going"><input className={inputCls} value={f.who} onChange={set("who")} /></Field>
           <Field label="Nights in temporary accommodation on the way out">
             <QuantityInput min={0} value={f.nights_en_route} onChange={(n) => setF({ ...f, nights_en_route: Math.max(0, n) })} />
-            <span className="mt-1 block text-xs text-slate-500">
-              Currently {f.nights_en_route === 0 ? "none — straight there" : `${f.nights_en_route} night(s)`}. This drives how much has to be reachable in the grab bag.
-            </span>
           </Field>
           <button onClick={() => setF({ ...f, international: !f.international })}
             className={`${btn} mb-4 w-full border-2 py-4 ${f.international ? "border-teal-700 bg-teal-100 text-teal-800" : "border-slate-300 bg-white text-slate-600"}`}>
             {f.international ? <><Check size={16} strokeWidth={3} /> International trip</> : "Domestic trip — tap if international"}
           </button>
-          {f.international && (
-            <p className="mb-4 rounded-lg border-2 border-teal-200 bg-teal-50 p-2 text-xs font-semibold text-teal-800">
-              Passports, birth certificates, travel insurance, international breakdown cover and plug adaptors will be suggested.
-            </p>
-          )}
-          <p className="mb-4 rounded-lg border-2 border-sky-200 bg-sky-50 p-2 text-xs font-semibold text-sky-800">
-            Swimming things will be suggested — they're the most commonly forgotten thing, whatever the season.
-            {["May", "June", "July", "August", "September"].includes(f.month) &&
-              " As it's " + f.month + ", insect repellent, sun cream, hats and sunglasses will be too."}
-            {["November", "December", "January", "February"].includes(f.month) &&
-              " As it's " + f.month + ", thermals, gloves, hats and waterproofs will be too."}
-          </p>
-          <Field label="What the children need"><textarea rows="5" className={inputCls} value={f.needs} onChange={set("needs")} /></Field>
+          <Field label="Plans, activities, anything unusual this time">
+            <textarea rows="5" className={inputCls} value={f.plans} onChange={set("plans")} placeholder="e.g. seal trip on a boat, smart clothes for a funeral, a relative's dog, no lift…" />
+          </Field>
+          <Field label="What the children need"><textarea rows="4" className={inputCls} value={f.needs} onChange={set("needs")} /></Field>
 
-          {lastTripJobs.length > 0 && (
-            <label className="mb-4 flex items-start gap-2 rounded-lg border-2 border-slate-300 bg-white p-3 text-sm font-semibold text-slate-700">
-              <input type="checkbox" checked={carryJobs} onChange={(e) => setCarryJobs(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0" />
-              <span>
-                Bring over the {lastTripJobs.length} jobs from {lastTripName}
-                <span className="mt-1 block text-xs font-normal text-slate-500">
-                  Insurance, assistance bookings, the cat — mostly the same every time. They come across unticked, and you can delete any that don't apply.
-                </span>
-              </span>
-            </label>
+          {trips.length > 0 ? (
+            <Field label="Start from this past trip">
+              <select className={inputCls} value={baseTrip?.id || ""} onChange={(e) => { setBaseId(e.target.value); setBaseTouched(true); }}>
+                {ranked.map(({ t }, i) => (
+                  <option key={t.id} value={t.id}>{t.name} — {t.month}, {t.days} nights, {t.transport}{i === 0 ? " (most similar)" : ""}</option>
+                ))}
+              </select>
+              <span className="mt-1 block text-xs text-slate-500">Everything from that trip goes on the list, along with its jobs and anything you wished you'd packed. You review it all before anything is created.</span>
+            </Field>
+          ) : null}
+
+          {baseTrip && (
+            <>
+              <button onClick={() => build(true)} disabled={loading} className={`${btn} w-full bg-teal-700 py-4 text-white disabled:opacity-60`}>
+                {loading ? <><Loader2 size={16} className="animate-spin" /> Reviewing {baseTrip.name} for this trip…</> : <><Sparkles size={16} /> Start from {baseTrip.name}, with AI suggestions</>}
+              </button>
+              <button onClick={() => build(false)} disabled={loading} className={`${btn} mt-3 w-full border-2 border-teal-700 bg-white py-4 text-teal-800 disabled:opacity-60`}>
+                Start from {baseTrip.name}, no AI
+              </button>
+            </>
           )}
-          {lastTripMissedItems.length > 0 && (
-            <label className="mb-4 flex items-start gap-2 rounded-lg border-2 border-amber-300 bg-amber-50 p-3 text-sm font-semibold text-amber-900">
-              <input type="checkbox" checked={carryMissed} onChange={(e) => setCarryMissed(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0" />
-              <span>
-                Add the {lastTripMissedItems.length} thing{lastTripMissedItems.length === 1 ? "" : "s"} you wished you'd packed on {lastTripName}
-                <span className="mt-1 block text-xs font-normal text-amber-800">
-                  {lastTripMissedItems.map((i) => i.name).join(", ")}
-                </span>
-              </span>
-            </label>
-          )}
-          {err && <p className="mb-3 rounded-xl border-2 border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">{err}</p>}
-          <button onClick={generate} disabled={loading} className={`${btn} w-full bg-teal-700 py-4 text-white disabled:opacity-60`}>
-            {loading ? <><Loader2 size={16} className="animate-spin" /> {progress || "Reading your past trips…"}</> : <><Sparkles size={16} /> Draft the list for me</>}
-          </button>
-          <button onClick={() => onCreate({ ...f, name: f.name || `${f.month} trip`, notes: f.needs }, [], carryJobs ? lastTripJobs : [], carryMissed ? lastTripMissedItems : [])} className={`${btn} mt-3 w-full border-2 border-slate-300 bg-white py-4`}>
+          <button onClick={() => onCreate(tripFields, [], [], [])} className={`${btn} mt-3 w-full border-2 border-slate-300 bg-white py-4`}>
             Start empty instead
           </button>
         </>
       ) : (
         <>
-          <p className="mb-2 text-sm text-slate-600">{draft.length} suggestions from {f.month}, {f.days} night{f.days === 1 ? "" : "s"} by {f.transport.toLowerCase()}, and what you wrote after past trips. Untick anything you don't want.</p>
-          {partialNote && (
-            <p className="mb-3 rounded-xl border-2 border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-800">{partialNote}</p>
+          <button onClick={() => setReview(null)} className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-500"><ArrowLeft size={15} /> Change the details</button>
+          {aiNote && <p className="mb-3 rounded-xl border-2 border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-800">{aiNote}</p>}
+
+          {review.baseItems.some((b) => b.why) && (
+            <>
+              <H note="Unticked for now. Tick any you want to keep.">Suggested to leave out</H>
+              <ul className="space-y-1.5">
+                {review.baseItems.filter((b) => b.why).map((b) => <Row key={b.key} k={"b:" + b.key} title={b.row.name} sub={itemSub(b.row)} why={b.why} />)}
+              </ul>
+            </>
           )}
-          <button onClick={() => setDraft(null)} className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-500"><ArrowLeft size={15} /> Change the details</button>
-          <ul className="mb-4 space-y-1.5">
-            {draft.map((r, i) => (
-              <li key={i}>
-                <button onClick={() => setPicked({ ...picked, [i]: !picked[i] })}
-                  className={`flex w-full items-center gap-2 rounded-lg border-2 px-2 py-2 text-left ${picked[i] ? "border-teal-600 bg-white" : "border-slate-200 bg-slate-100 opacity-60"}`}>
-                  <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border-2 ${picked[i] ? "border-teal-600 bg-teal-600 text-white" : "border-slate-300"}`}>
-                    {picked[i] && <Check size={12} strokeWidth={3} />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-semibold">
-                      {r.name}{r.quantity > 1 && ` ×${r.quantity}`}
-                      {r.is_prescription && <Pill size={11} className="ml-1 inline text-teal-700" />}
-                      {r.last_minute && <Snowflake size={11} className="ml-1 inline text-sky-600" />}
-                    </span>
-                    <span className="block text-xs uppercase tracking-wide text-slate-400">{r.room_source} → {r.assigned_bag}</span>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          <button onClick={() => onCreate({ name: f.name || `${f.month} trip`, month: f.month, days: f.days, transport: f.transport, accommodation: f.accommodation, international: f.international, nights_en_route: f.nights_en_route, notes: f.needs }, chosen, carryJobs ? lastTripJobs : [], carryMissed ? lastTripMissedItems : [])}
-            className={`${btn} w-full bg-slate-900 py-4 text-white`}>Create trip with {chosen.length} items</button>
+          {review.addLib.length > 0 && (
+            <>
+              <H note="From your library — already ticked.">Suggested to add</H>
+              <ul className="space-y-1.5">
+                {review.addLib.map((b) => <Row key={b.key} k={"l:" + b.key} title={b.row.name} sub={itemSub(b.row)} why={b.why} tone="text-teal-700" />)}
+              </ul>
+            </>
+          )}
+          {review.addNew.length > 0 && (
+            <>
+              <div className="mb-1.5 mt-5 rounded-lg border-2 border-amber-300 bg-amber-50 p-2">
+                <p className="text-sm font-bold text-amber-900">New ideas — not in your library</p>
+                <p className="text-xs text-amber-800">Nothing in the library seemed to fit. Unticked; tick only what you'd genuinely add as a new item.</p>
+              </div>
+              <ul className="space-y-1.5">
+                {review.addNew.map((b) => <Row key={b.key} k={"n:" + b.key} title={b.row.name} sub="new item" why={b.why} />)}
+              </ul>
+            </>
+          )}
+          {review.wished.length > 0 && (
+            <>
+              <H note="Things you said you wished you'd packed.">Wished we'd packed</H>
+              <ul className="space-y-1.5">
+                {review.wished.map((b) => <Row key={b.key} k={"w:" + b.key} title={b.row.name} sub={itemSub(b.row)} />)}
+              </ul>
+            </>
+          )}
+
+          <H>Everything else from {baseTrip?.name} ({review.baseItems.filter((b) => !b.why).length})</H>
+          <button onClick={() => setShowRest(!showRest)} className="mb-2 text-sm font-bold text-teal-700">
+            {showRest ? "Hide the list" : "Show the list"}
+          </button>
+          {showRest && (
+            <ul className="space-y-1.5">
+              {review.baseItems.filter((b) => !b.why).map((b) => <Row key={b.key} k={"b:" + b.key} title={b.row.name} sub={itemSub(b.row)} />)}
+            </ul>
+          )}
+
+          {(review.baseJobs.length > 0 || review.addJobs.length > 0) && (
+            <>
+              <H note="Jobs from that trip, ticked unless suggested to drop. New job ideas are unticked.">Jobs</H>
+              <ul className="space-y-1.5">
+                {review.baseJobs.map((j, i) => <Row key={"j" + i} k={"j:" + i} title={j.job.title} sub={j.job.kind} why={j.why} />)}
+                {review.addJobs.map((j, i) => <Row key={"aj" + i} k={"aj:" + i} title={j.job.title} sub={`new · ${j.job.kind}`} why={j.why} tone="text-teal-700" />)}
+              </ul>
+            </>
+          )}
+
+          <button onClick={create} className={`${btn} mt-5 w-full bg-slate-900 py-4 text-white`}>
+            Create trip with {count} items and {jobCount} jobs
+          </button>
         </>
       )}
     </Sheet>
@@ -3388,7 +3588,7 @@ function LibrarySheet({ open, onClose, items, trips, activeTripId, rooms, bags, 
                             <p className="truncate text-xs text-slate-400">
                               {excluded && <span className="font-bold text-slate-500">Not this trip · </span>}
                               <span className="font-semibold text-teal-700">{e.room_source || "Unsorted"}</span> → {e.assigned_bag || "No bag"}
-                              {e.tripIds.size > 1 && <span> · used on {e.tripIds.size} trips</span>}
+                              {[...e.tripIds].filter(Boolean).length > 1 && <span> · used on {[...e.tripIds].filter(Boolean).length} trips</span>}
                             </p>
                           )}
                         </button>
