@@ -118,7 +118,7 @@ const CloudOff = (p) => <LucideIcon name="CloudOff" {...p} />;
 /* Bumped whenever the file changes, and shown next to "Synced" in the header
    — so "is my phone actually running the new version?" is answerable at a
    glance instead of by guesswork. */
-const BUILD = "b36";
+const BUILD = "b37";
 
 const DEFAULT_ROOMS = [
   "Kitchen", "Fridge / Freezer", "Bathroom", "Medicine Cabinet",
@@ -391,11 +391,63 @@ function demoSeed() {
 
 /* --------------------------- supabase REST -------------------------- */
 
+/* ------------------- sign-in (Supabase Auth) -------------------
+   Since b37 every row belongs to a household and the database only shows a
+   row to signed-in members of that household. The publishable key alone now
+   shows nothing. The session lives on this phone only. */
+const AUTH_KEY = "packing:auth";
+let CURRENT_HOUSEHOLD = null;
+const readAuth = () => { try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "null"); } catch { return null; } };
+const writeAuth = (a) => { try { a ? localStorage.setItem(AUTH_KEY, JSON.stringify(a)) : localStorage.removeItem(AUTH_KEY); } catch {} };
+async function authCall(url, key, path, body, method = "POST", token) {
+  const res = await fetch(`${url.replace(/\/$/, "")}/auth/v1/${path}`, {
+    method, headers: { apikey: key, "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const t = await res.text();
+  let j = {}; try { j = t ? JSON.parse(t) : {}; } catch {}
+  if (!res.ok) throw new Error(j.msg || j.error_description || j.message || t || res.statusText);
+  return j;
+}
+const sessionFrom = (j, email) => ({
+  access_token: j.access_token, refresh_token: j.refresh_token,
+  expires_at: Date.now() + (Number(j.expires_in) || 3600) * 1000, email: j.user?.email || email || "",
+});
+async function refreshSession(url, key) {
+  const a = readAuth();
+  if (!a?.refresh_token) return null;
+  try { const s = sessionFrom(await authCall(url, key, "token?grant_type=refresh_token", { refresh_token: a.refresh_token }), a.email); writeAuth(s); return s; }
+  catch (e) { if (/invalid|not found|revoked/i.test(String(e.message))) writeAuth(null); return null; }
+}
+async function validToken(url, key) {
+  let a = readAuth();
+  if (!a) return null;
+  if ((a.expires_at || 0) - Date.now() < 60000) a = (await refreshSession(url, key)) || a;
+  return a?.access_token || null;
+}
+/* Coming back from an emailed sign-in link: the tokens arrive in the address
+   after "#". Keep them and tidy the address bar. */
+(function captureMagicLink() {
+  try {
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get("access_token")) {
+      writeAuth({ access_token: h.get("access_token"), refresh_token: h.get("refresh_token"),
+        expires_at: Date.now() + Number(h.get("expires_in") || 3600) * 1000, email: "" });
+      history.replaceState(null, "", location.pathname + location.search);
+    } else if (h.get("error_description")) {
+      window.__AUTH_LINK_ERROR__ = h.get("error_description").replace(/\+/g, " ");
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch {}
+})();
+
 function makeClient(url, key) {
   const base = url.replace(/\/$/, "");
-  const h = { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
-  const go = async (path, opts = {}) => {
+  const go = async (path, opts = {}, retried = false) => {
+    const tok = await validToken(url, key);
+    const h = { apikey: key, Authorization: `Bearer ${tok || key}`, "Content-Type": "application/json" };
     const res = await fetch(`${base}/rest/v1/${path}`, { ...opts, headers: { ...h, ...(opts.headers || {}) } });
+    if (res.status === 401 && !retried && (await refreshSession(url, key))) return go(path, opts, true);
     if (!res.ok) throw new Error((await res.text()) || res.statusText);
     const t = await res.text();
     return t ? JSON.parse(t) : null;
@@ -415,6 +467,7 @@ function makeClient(url, key) {
     insert: (table, rows) => go(table, { method: "POST", headers: { Prefer: "return=representation" }, body: JSON.stringify(rows) }),
     update: (table, id, patch) => go(`${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
     remove: (table, id) => go(`${table}?id=eq.${id}`, { method: "DELETE" }),
+    rpc: (fn, args) => go(`rpc/${fn}`, { method: "POST", body: JSON.stringify(args || {}) }),
     /* Insert-or-update in one call, for the single shared settings row —
        simpler than checking existence first from a phone on a flaky connection. */
     upsert: (table, row) => go(table, { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=representation" }, body: JSON.stringify(row) }),
@@ -891,6 +944,9 @@ function App() {
   const [settings, setSettings] = useState({ url: "", key: "" });
   const [client, setClient] = useState(null);
   const [status, setStatus] = useState("demo");
+  const [household, setHousehold] = useState(null);
+  const [authCtx, setAuthCtx] = useState(null);
+  const [editTripId, setEditTripId] = useState(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [busy, setBusy] = useState("");
 
@@ -975,9 +1031,9 @@ function App() {
     if (next.me) setMe(next.me); // "me" stays a personal, per-device preference
     if (client) {
       try {
-        await client.upsert("app_settings", { id: "shared", rooms: merged.rooms, bags: merged.bags, packers: merged.packers });
+        await client.upsert("app_settings", { id: "shared", household_id: CURRENT_HOUSEHOLD, rooms: merged.rooms, bags: merged.bags, packers: merged.packers });
       } catch {
-        enqueue({ kind: "upsert", table: "app_settings", row: { id: "shared", rooms: merged.rooms, bags: merged.bags, packers: merged.packers } });
+        enqueue({ kind: "upsert", table: "app_settings", row: { id: "shared", household_id: CURRENT_HOUSEHOLD, rooms: merged.rooms, bags: merged.bags, packers: merged.packers } });
         drainQueue();
       }
     } else {
@@ -1000,8 +1056,8 @@ function App() {
     setArchivedLibraryItems(next);
     await store.set("archived-library-items", next);
     if (client) {
-      try { await client.upsert("app_settings", { id: "shared", archived: next }); }
-      catch { enqueue({ kind: "upsert", table: "app_settings", row: { id: "shared", archived: next } }); drainQueue(); }
+      try { await client.upsert("app_settings", { id: "shared", household_id: CURRENT_HOUSEHOLD, archived: next }); }
+      catch { enqueue({ kind: "upsert", table: "app_settings", row: { id: "shared", household_id: CURRENT_HOUSEHOLD, archived: next } }); drainQueue(); }
     }
   };
   const archiveLibraryItem = (key) => saveArchive([...new Set([...archivedRef.current, key])]);
@@ -1011,6 +1067,20 @@ function App() {
     setBusy("connect");
     try {
       const c = makeClient(url, key);
+      setAuthCtx({ url, key, seed });
+      if (!readAuth()) { setStatus("signin"); setBusy(""); return; }
+      let hh = null;
+      try { hh = ((await c.rpc("my_household")) || [])[0] || null; }
+      catch (e) {
+        const m = String(e?.message || e);
+        if (/my_household|PGRST202|Could not find the function/i.test(m)) throw new Error("This build needs the new database setup. Run step1-prepare.sql in Supabase first (see the README).");
+        if (/JWT|401|expired/i.test(m)) { writeAuth(null); setStatus("signin"); setBusy(""); return; }
+        throw e;
+      }
+      if (!hh) { setStatus("household"); setBusy(""); return; }
+      CURRENT_HOUSEHOLD = hh.id; setHousehold(hh);
+      const a = readAuth();
+      if (a && !a.email) { try { const u = await authCall(url, key, "user", null, "GET", a.access_token); writeAuth({ ...a, email: u.email }); } catch {} }
       const [t, i, k, ct, ph, appSettings] = await Promise.all([
         c.all("trips"), c.all("items"), c.all("tasks"), c.all("contacts"), c.all("photos"),
         c.all("app_settings").catch(() => []), // table may not exist yet on an older setup
@@ -1072,7 +1142,7 @@ function App() {
       if (!migrated) {
         finalArchive = [...new Set([...sharedArchive, ...localArchive])];
         try {
-          if (finalArchive.length !== sharedArchive.length) await c.upsert("app_settings", { id: "shared", archived: finalArchive });
+          if (finalArchive.length !== sharedArchive.length) await c.upsert("app_settings", { id: "shared", household_id: CURRENT_HOUSEHOLD, archived: finalArchive });
           await store.set("archive-merged-to-shared", true);
         } catch { /* archived column not added yet — keep local list for now, retry next connect */ finalArchive = localArchive; }
       }
@@ -1081,7 +1151,7 @@ function App() {
       await store.set("archived-library-items", finalArchive);
 
       if (needsWrite) {
-        try { await c.upsert("app_settings", { id: "shared", rooms: finalRooms, bags: finalBags, packers: finalPackers }); }
+        try { await c.upsert("app_settings", { id: "shared", household_id: CURRENT_HOUSEHOLD, rooms: finalRooms, bags: finalBags, packers: finalPackers }); }
         catch { /* app_settings table missing or unreachable; local values still work for this session */ }
       }
 
@@ -1142,7 +1212,7 @@ function App() {
           if (missingR.length || missingB.length) {
             r = missingR.length ? [...r, ...missingR] : r;
             b = missingB.length ? [...b, ...missingB] : b;
-            try { await client.upsert("app_settings", { id: "shared", rooms: r, bags: b, packers: shared.packers || DEFAULT_PACKERS }); } catch {}
+            try { await client.upsert("app_settings", { id: "shared", household_id: CURRENT_HOUSEHOLD, rooms: r, bags: b, packers: shared.packers || DEFAULT_PACKERS }); } catch {}
           }
           setRooms(r); setBags(b);
           if (shared.packers?.length) setPackers(shared.packers);
@@ -1743,7 +1813,19 @@ function App() {
         }} />
 
       <NewTripSheet open={sheet === "newtrip"} trips={trips} items={liveItems} archivedNames={archivedNameSet} tasks={tasks} rooms={rooms} bags={bags}
-        onClose={() => setSheet(null)}
+        editTrip={editTripId ? trips.find((t) => t.id === editTripId) : null}
+        onSaveEdit={async (fields, chosen, jobs) => {
+          const id = editTripId;
+          await patch("trips", id, fields);
+          if (chosen?.length) await addItems(chosen, id);
+          if (jobs?.length) {
+            const rows = jobs.map((x, n) => ({ id: uid(), trip_id: id, kind: x.kind, title: x.title, notes: x.notes || "", done: false, packer: x.packer || "Either of us", position: Date.now() + n }));
+            setTasks((p) => [...p, ...rows]);
+            if (client) { try { await client.insert("tasks", rows); } catch { enqueue({ kind: "insert", table: "tasks", rows }); drainQueue(); } }
+          }
+          setEditTripId(null); setSheet(null);
+        }}
+        onClose={() => { setEditTripId(null); setSheet(null); }}
         onCreate={async (trip, generated, carryJobs, carryMissed) => {
           const t = await addTrip(trip);
           if (generated?.length) await addItems(generated, t.id);
@@ -1840,13 +1922,20 @@ function App() {
         onCopyItems={(rows) => addItems(rows)}
         onCopyTrip={(id) => { copyWholeTrip(id); setSheet(null); }}
         onResetTicks={() => { resetTicks(); setSheet(null); }}
-        onMergeDuplicates={mergeTripDuplicates} onDeleteTrip={deleteTrip} />
+        onMergeDuplicates={mergeTripDuplicates} onDeleteTrip={deleteTrip}
+        onEditSetup={(id) => { setEditTripId(id); setSheet("newtrip"); }} />
 
       <ListsSheet open={sheet === "lists"} rooms={rooms} bags={bags} packers={packers} me={me}
         onClose={() => setSheet(null)} save={savePlaces}
         renameEverywhere={renameEverywhere} countUsing={countUsing} />
 
+      {(status === "signin" || status === "household") && authCtx && (
+        <AccountScreen mode={status} ctx={authCtx}
+          onSignedIn={() => connect(authCtx.url, authCtx.key, authCtx.seed)}
+          onDemo={() => { setStatus("demo"); setStatusMsg(""); }} />
+      )}
       <SettingsSheet open={sheet === "settings"} settings={settings} setSettings={setSettings}
+        household={household} onSignOut={() => { writeAuth(null); CURRENT_HOUSEHOLD = null; location.reload(); }}
         connect={connect} status={status} statusMsg={statusMsg} busy={busy === "connect"}
         trip={activeTrip} tripItems={tripItems} tripTasks={tripTasks}
         onClose={() => setSheet(null)} onOpenLists={() => setSheet("lists")} />
@@ -3048,13 +3137,15 @@ Max 12 of each kind. Fewer is fine.`;
   return callClaude(prompt, 2000);
 }
 
-function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms, bags, onCreate }) {
-  const [f, setF] = useState({
+function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms, bags, onCreate, editTrip, onSaveEdit }) {
+  const blankForm = () => ({
     name: "", month: TRIP_MONTHS[new Date().getMonth()], days: 2, transport: "Car",
     accommodation: "Self-catering", international: false, nights_en_route: 0,
     who: "All four of us", provides: "", plans: "",
     needs: "S: PEG fed, wheelchair user, puree and limited finger foods, smoothie only for drinks, osmotic and stimulant laxatives, suppositories, PEG kit including extension tubes. F: sound sensitive, ear defenders, chewy necklace.",
+    pasted: "",
   });
+  const [f, setF] = useState(blankForm);
   const [baseId, setBaseId] = useState("");
   const [baseTouched, setBaseTouched] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -3070,7 +3161,17 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
   const suggestedBase = ranked[0]?.t;
   const baseTrip = trips.find((t) => t.id === (baseTouched ? baseId : suggestedBase?.id)) || null;
 
-  useEffect(() => { if (open) { setReview(null); setPick({}); setAiNote(""); setBaseTouched(false); setShowRest(false); } }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    setReview(null); setPick({}); setAiNote(""); setBaseTouched(false); setShowRest(false);
+    if (editTrip) {
+      const t = editTrip;
+      setF({ ...blankForm(), ...(t.setup || {}), pasted: "", name: t.name || "", month: t.month || blankForm().month, days: t.days ?? 2,
+        transport: t.transport || "Car", accommodation: t.accommodation || "Self-catering", international: !!t.international, nights_en_route: t.nights_en_route || 0 });
+    } else setF(blankForm());
+  }, [open, editTrip?.id]);
+  /* When editing, anything already on the trip is left alone: the review only offers additions. */
+  const onTripKeys = useMemo(() => new Set((items || []).filter((i) => editTrip && i.trip_id === editTrip.id).map((i) => (i.name || "").toLowerCase().replace(/[^a-z0-9]/g, ""))), [items, editTrip]);
 
   const libraryByKey = useMemo(() => {
     const m = new Map();
@@ -3085,29 +3186,43 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
     notes_or_special_instructions: it.notes_or_special_instructions || "", ...extra,
   });
 
-  const build = async (useAI) => {
-    if (!baseTrip) return;
+  const build = async (useAI, noBase = false) => {
+    if (!baseTrip && !noBase) return;
+    const bt = noBase ? null : baseTrip;
     setLoading(true); setAiNote("");
     /* Base items: everything on the chosen trip, deduped, archived left out. */
-    const seen = new Set();
+    const seen = new Set(onTripKeys);
+    /* Lines pasted into the form: matched to the library where possible. */
+    const pasted = [];
+    (f.pasted || "").split(/\r?\n/).forEach((raw) => {
+      if (!raw.trim()) return;
+      const p = parseListItem(raw);
+      const k = norm(p.name);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      const lib = libraryByKey.get(k);
+      pasted.push({ key: k, isNew: !lib, row: toRow(lib || { name: p.name.slice(0, 80) }, { quantity: p.quantity || 1, ...(p.notes ? { notes_or_special_instructions: p.notes } : {}) }) });
+    });
     const baseItems = [];
-    (items || []).filter((i) => i.trip_id === baseTrip.id).forEach((i) => {
+    (items || []).filter((i) => bt && i.trip_id === bt.id).forEach((i) => {
       const k = norm(i.name);
       if (!k || seen.has(k) || (archivedNames && archivedNames.has(k))) return;
       seen.add(k); baseItems.push({ key: k, row: toRow(libraryByKey.get(k) || i, { quantity: i.quantity || 1 }), why: "" });
     });
     /* Wished-we'd-packed from the base trip AND the most recent trip. */
     const wished = [];
-    const wishTrips = [baseTrip.id, sortedTrips[0]?.id].filter(Boolean);
+    const wishTrips = [bt?.id, sortedTrips[0]?.id].filter((x) => x && x !== editTrip?.id);
     (items || []).filter((i) => wishTrips.includes(i.trip_id) && i.was_missed).forEach((i) => {
       const k = norm(i.name);
       if (!k || seen.has(k) || (archivedNames && archivedNames.has(k))) return;
       seen.add(k); wished.push({ key: k, row: toRow(i, { was_missed: false }) });
     });
-    const baseJobs = (tasks || []).filter((t) => t.trip_id === baseTrip.id).map((t) => ({ key: norm(t.title), job: t, why: "" }));
+    const tripJobKeys = new Set((tasks || []).filter((t) => editTrip && t.trip_id === editTrip.id).map((t) => norm(t.title)));
+    const baseJobs = (tasks || []).filter((t) => bt && t.trip_id === bt.id && !tripJobKeys.has(norm(t.title))).map((t) => ({ key: norm(t.title), job: t, why: "" }));
 
-    const r = { baseItems, wished, baseJobs, addLib: [], addNew: [], addJobs: [] };
-    if (useAI) {
+    const r = { baseItems, wished, baseJobs, pasted, addLib: [], addNew: [], addJobs: [] };
+    if (useAI && bt) {
+      const baseTrip = bt;
       try {
         const out = await reviewTripDraft({ f, baseTrip, baseNames: baseItems.map((b) => b.row.name), baseJobs: baseJobs.map((j) => j.job.title), libraryNames, history: historyText(sortedTrips.filter((t) => t.id !== baseTrip.id).slice(0, 4), items) });
         const addedKeys = new Set(seen);
@@ -3132,7 +3247,8 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
     /* Default ticks: base items on unless flagged for removal; library adds on;
        new ideas off; wished on; base jobs on unless flagged; new jobs off. */
     const p = {};
-    baseItems.forEach((b) => { p["b:" + b.key] = !b.why; });
+    baseItems.forEach((b) => { p["b:" + b.key] = !b.why && !editTrip; });
+    pasted.forEach((b) => { p["p:" + b.key] = true; });
     r.addLib.forEach((b) => { p["l:" + b.key] = true; });
     r.addNew.forEach((b) => { p["n:" + b.key] = false; });
     wished.forEach((b) => { p["w:" + b.key] = true; });
@@ -3142,7 +3258,7 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
   };
 
   const fullNotes = [f.needs, f.who && `Who's going: ${f.who}`, f.provides && `Accommodation provides: ${f.provides}`, f.plans && `Plans: ${f.plans}`].filter(Boolean).join("\n\n");
-  const tripFields = { name: f.name || `${f.month} trip`, month: f.month, days: f.days, transport: f.transport, accommodation: f.accommodation, international: f.international, nights_en_route: f.nights_en_route, notes: fullNotes };
+  const tripFields = { setup: { who: f.who, provides: f.provides, plans: f.plans, needs: f.needs }, name: f.name || `${f.month} trip`, month: f.month, days: f.days, transport: f.transport, accommodation: f.accommodation, international: f.international, nights_en_route: f.nights_en_route, notes: fullNotes };
 
   const create = () => {
     const r = review;
@@ -3151,12 +3267,14 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
       ...r.addLib.filter((b) => pick["l:" + b.key]).map((b) => b.row),
       ...r.addNew.filter((b) => pick["n:" + b.key]).map((b) => b.row),
       ...r.wished.filter((b) => pick["w:" + b.key]).map((b) => b.row),
+      ...(r.pasted || []).filter((b) => pick["p:" + b.key]).map((b) => b.row),
     ];
     const jobs = [
       ...r.baseJobs.filter((_, i) => pick["j:" + i]).map((j) => j.job),
       ...r.addJobs.filter((_, i) => pick["aj:" + i]).map((j) => j.job),
     ];
-    onCreate(tripFields, chosen, jobs, []);
+    if (editTrip) onSaveEdit(tripFields, chosen, jobs);
+    else onCreate(tripFields, chosen, jobs, []);
   };
 
   const Row = ({ k, title, sub, why, tone }) => (
@@ -3185,7 +3303,7 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
   const jobCount = review ? Object.entries(pick).filter(([k, v]) => v && (k.startsWith("j:") || k.startsWith("aj:"))).length : 0;
 
   return (
-    <Sheet open={open} title="New trip" onClose={onClose}>
+    <Sheet open={open} title={editTrip ? `Edit setup: ${editTrip.name}` : "New trip"} onClose={onClose}>
       {!review ? (
         <>
           <Field label="Trip name"><input className={inputCls} value={f.name} onChange={set("name")} placeholder="Half-term by the sea" /></Field>
@@ -3222,6 +3340,9 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
             <textarea rows="5" className={inputCls} value={f.plans} onChange={set("plans")} placeholder="e.g. seal trip on a boat, smart clothes for a funeral, a relative's dog, no lift…" />
           </Field>
           <Field label="What the children need"><textarea rows="4" className={inputCls} value={f.needs} onChange={set("needs")} /></Field>
+          <Field label="Paste a list (optional)">
+            <textarea rows="5" className={inputCls} value={f.pasted} onChange={set("pasted")} placeholder={"One thing per line, e.g. a kit list from school or Beavers.\nMatched to your library; anything new is marked."} />
+          </Field>
 
           {trips.length > 0 ? (
             <Field label="Start from this past trip">
@@ -3244,8 +3365,14 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
               </button>
             </>
           )}
-          <button onClick={() => onCreate(tripFields, [], [], [])} className={`${btn} mt-3 w-full border-2 border-slate-300 bg-white py-4`}>
-            Start empty instead
+          <button onClick={() => {
+              if ((f.pasted || "").trim()) build(false, true);
+              else if (editTrip) onSaveEdit(tripFields, [], []);
+              else onCreate(tripFields, [], [], []);
+            }} className={`${btn} mt-3 w-full border-2 border-slate-300 bg-white py-4`}>
+            {editTrip
+              ? ((f.pasted || "").trim() ? "Just add the pasted list" : "Just save the details")
+              : ((f.pasted || "").trim() ? "Start with just the pasted list" : "Start empty instead")}
           </button>
         </>
       ) : (
@@ -3273,6 +3400,14 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
             );
           })()}
 
+          {review.pasted?.length > 0 && (
+            <>
+              <H note="Ticked. Ones marked new aren't in your library yet — untick anything that isn't for you.">From your pasted list</H>
+              <ul className="space-y-1.5">
+                {review.pasted.map((b) => <Row key={b.key} k={"p:" + b.key} title={b.row.name} sub={b.isNew ? "new item — set its room and bag later" : itemSub(b.row)} tone="text-amber-700" why={b.isNew ? "new" : ""} />)}
+              </ul>
+            </>
+          )}
           {review.baseItems.some((b) => b.why) && (
             <>
               <H note="Unticked for now. Tick any you want to keep.">Suggested to leave out</H>
@@ -3309,7 +3444,8 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
             </>
           )}
 
-          <H>Everything else from {baseTrip?.name} ({review.baseItems.filter((b) => !b.why).length})</H>
+          {review.baseItems.filter((b) => !b.why).length > 0 && <>
+          <H note={editTrip ? "Not already on this trip. Unticked — tick what you want to add." : undefined}>Everything else from {baseTrip?.name} ({review.baseItems.filter((b) => !b.why).length})</H>
           <button onClick={() => setShowRest(!showRest)} className="mb-2 text-sm font-bold text-teal-700">
             {showRest ? "Hide the list" : "Show the list"}
           </button>
@@ -3318,6 +3454,7 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
               {review.baseItems.filter((b) => !b.why).map((b) => <Row key={b.key} k={"b:" + b.key} title={b.row.name} sub={itemSub(b.row)} />)}
             </ul>
           )}
+          </>}
 
           {(review.baseJobs.length > 0 || review.addJobs.length > 0) && (
             <>
@@ -3330,7 +3467,7 @@ function NewTripSheet({ open, onClose, trips, items, archivedNames, tasks, rooms
           )}
 
           <button onClick={create} className={`${btn} mt-5 w-full bg-slate-900 py-4 text-white`}>
-            Create trip with {count} items and {jobCount} jobs
+            {editTrip ? `Add ${count} items and ${jobCount} jobs to this trip` : `Create trip with ${count} items and ${jobCount} jobs`}
           </button>
         </>
       )}
@@ -3872,7 +4009,7 @@ function LibrarySheet({ open, onClose, items, trips, activeTripId, rooms, bags, 
   );
 }
 
-function TripsSheet({ open, onClose, onNewTrip, trips, items, activeTripId, onSwitch, onCopyItems, onCopyTrip, onResetTicks, onMergeDuplicates, onDeleteTrip }) {
+function TripsSheet({ open, onClose, onNewTrip, trips, items, activeTripId, onSwitch, onCopyItems, onCopyTrip, onResetTicks, onMergeDuplicates, onDeleteTrip, onEditSetup }) {
   const [openTrip, setOpenTrip] = useState(null);
   const [confirmDel, setConfirmDel] = useState(null);
   const [tripMsg, setTripMsg] = useState("");
@@ -3948,6 +4085,7 @@ function TripsSheet({ open, onClose, onNewTrip, trips, items, activeTripId, onSw
                   {t.id !== activeTripId
                     ? <button onClick={() => onSwitch(t.id)} className={`${btn} bg-slate-900 text-white`}>Pack this one</button>
                     : <button onClick={onResetTicks} className={`${btn} border-2 border-amber-300 bg-white text-amber-800`}><RotateCcw size={15} /> Untick all</button>}
+                  <button onClick={() => onEditSetup(t.id)} className={`${btn} col-span-2 border-2 border-teal-700 bg-white text-teal-800`}><Sparkles size={15} /> Edit trip setup / add suggestions</button>
                   <button onClick={() => onCopyTrip(t.id)} className={`${btn} col-span-2 border-2 border-slate-300 bg-white`}><Copy size={15} /> Repeat as a new trip</button>
                   {(() => {
                     const seenK = new Set(); let dupes = 0;
@@ -4337,11 +4475,105 @@ function exportTripPrintable(trip, items, tasks) {
   return true;
 }
 
-function SettingsSheet({ open, onClose, onOpenLists, settings, setSettings, connect, status, statusMsg, busy, trip, tripItems, tripTasks }) {
+/* Full-screen sign-in and household set-up. Shown whenever this phone has a
+   Supabase project saved but no signed-in session, or no household yet. */
+function AccountScreen({ mode, ctx, onSignedIn, onDemo }) {
+  const [email, setEmail] = useState(readAuth()?.email || "");
+  const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState(window.__AUTH_LINK_ERROR__ ? `That sign-in link didn't work: ${window.__AUTH_LINK_ERROR__}` : "");
+  const [busy, setBusy] = useState(false);
+  const [hhName, setHhName] = useState("");
+  const [code, setCode] = useState("");
+  const [sample, setSample] = useState(false);
+  const run = async (fn) => { setBusy(true); setMsg(""); try { await fn(); } catch (e) { setMsg(String(e?.message || e).replace(/^\{.*"message":"([^"]+)".*\}$/, "$1")); } setBusy(false); };
+  const here = location.origin + location.pathname;
+
+  const signIn = () => run(async () => {
+    const j = await authCall(ctx.url, ctx.key, "token?grant_type=password", { email: email.trim(), password });
+    writeAuth(sessionFrom(j, email.trim())); onSignedIn();
+  });
+  const signUp = () => run(async () => {
+    if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
+    const j = await authCall(ctx.url, ctx.key, `signup?redirect_to=${encodeURIComponent(here)}`, { email: email.trim(), password });
+    if (j.access_token) { writeAuth(sessionFrom(j, email.trim())); onSignedIn(); }
+    else setMsg("Account created. Check your email and tap the confirmation link — it brings you back here signed in.");
+  });
+  const magic = () => run(async () => {
+    await authCall(ctx.url, ctx.key, `otp?redirect_to=${encodeURIComponent(here)}`, { email: email.trim(), create_user: true });
+    setMsg("Sent. Open the email on this phone and tap the link — it brings you back here signed in.");
+  });
+  const create = () => run(async () => {
+    const c = makeClient(ctx.url, ctx.key);
+    const r = await c.rpc("create_household", { p_name: hhName }); const h = Array.isArray(r) ? r[0] : r;
+    if (sample) {
+      CURRENT_HOUSEHOLD = h?.id || null;
+      const tid = uid();
+      await c.insert("trips", [{ id: tid, name: "Example: weekend by the sea", month: "June", days: 2, transport: "Car", accommodation: "Self-catering", created_at: new Date().toISOString() }]);
+      const rows = [["Toothbrushes", "Bathroom", 4], ["Sun cream", "Bathroom", 1], ["Swimming costumes", "Bedrooms", 4], ["Pyjamas", "Bedrooms", 4], ["Phone chargers", "Living room", 2], ["Snacks for the car", "Kitchen", 1], ["Wellies", "Hallway", 4], ["Raincoats", "Hallway", 4]];
+      await c.insert("items", rows.map(([name, room, q]) => ({ id: uid(), trip_id: tid, name, room_source: room, assigned_bag: "Main suitcase", quantity: q, is_packed: false })));
+    }
+    onSignedIn();
+  });
+  const join = () => run(async () => {
+    await makeClient(ctx.url, ctx.key).rpc("join_household", { p_code: code });
+    onSignedIn();
+  });
+
+  return (
+    <div className="fixed inset-0 z-50 overflow-auto bg-slate-50 p-5">
+      <div className="mx-auto max-w-md">
+        <h1 className="mb-1 text-2xl font-extrabold">Packing</h1>
+        {mode === "signin" ? (
+          <>
+            <p className="mb-5 text-sm text-slate-600">Sign in to see your household's trips. Nobody without an account in your household can see them.</p>
+            <Field label="Email"><input className={inputCls} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
+            <Field label="Password"><input className={inputCls} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+            <button disabled={busy || !email || !password} onClick={signIn} className={`${btn} w-full bg-slate-900 py-4 text-white disabled:opacity-50`}>Sign in</button>
+            <button disabled={busy || !email || !password} onClick={signUp} className={`${btn} mt-3 w-full border-2 border-slate-900 bg-white py-4 disabled:opacity-50`}>Create an account</button>
+            <button disabled={busy || !email} onClick={magic} className={`${btn} mt-3 w-full border-2 border-teal-700 bg-white py-4 text-teal-800 disabled:opacity-50`}>Email me a sign-in link instead</button>
+          </>
+        ) : (
+          <>
+            <p className="mb-5 text-sm text-slate-600">Signed in as {readAuth()?.email || "you"}. Last step: start a household, or join one with the invite code from someone already in it (Settings shows it).</p>
+            <div className="mb-6 rounded-xl border-2 border-slate-300 bg-white p-4">
+              <p className="mb-2 font-bold">Join an existing household</p>
+              <Field label="Invite code"><input className={`${inputCls} font-mono uppercase tracking-widest`} value={code} onChange={(e) => setCode(e.target.value)} placeholder="AB12CD34" /></Field>
+              <button disabled={busy || code.trim().length < 6} onClick={join} className={`${btn} w-full bg-slate-900 py-4 text-white disabled:opacity-50`}>Join</button>
+            </div>
+            <div className="rounded-xl border-2 border-slate-300 bg-white p-4">
+              <p className="mb-2 font-bold">Or start a new household</p>
+              <Field label="Household name"><input className={inputCls} value={hhName} onChange={(e) => setHhName(e.target.value)} placeholder="e.g. The Smiths" /></Field>
+              <button onClick={() => setSample(!sample)} className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-700">
+                <span className={`flex h-5 w-5 items-center justify-center rounded border-2 ${sample ? "border-teal-600 bg-teal-600 text-white" : "border-slate-300"}`}>{sample && <Check size={12} strokeWidth={3} />}</span>
+                Add an example trip to explore
+              </button>
+              <button disabled={busy} onClick={create} className={`${btn} w-full border-2 border-slate-900 bg-white py-4 disabled:opacity-50`}>Start household</button>
+            </div>
+            <button onClick={() => { writeAuth(null); location.reload(); }} className="mt-4 text-sm font-bold text-slate-500">Sign out</button>
+          </>
+        )}
+        {busy && <p className="mt-4 flex items-center gap-2 text-sm text-slate-500"><Loader2 size={14} className="animate-spin" /> Working…</p>}
+        {msg && <p className="mt-4 rounded-xl border-2 border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-900">{msg}</p>}
+        <button onClick={onDemo} className="mt-8 w-full text-center text-sm font-bold text-slate-500 underline">Not now — use demo mode on this phone only</button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsSheet({ open, onClose, onOpenLists, settings, setSettings, connect, status, statusMsg, busy, trip, tripItems, tripTasks, household, onSignOut }) {
   const [copied, setCopied] = useState(false);
   const [exportMsg, setExportMsg] = useState("");
   return (
     <Sheet open={open} title="Settings" onClose={onClose}>
+      {household && (
+        <div className="mb-6 rounded-xl border-2 border-teal-200 bg-teal-50 p-3 text-sm">
+          <p className="font-bold text-teal-900">{household.name}</p>
+          <p className="text-teal-800">Signed in as {readAuth()?.email || "you"}</p>
+          <p className="mt-2 text-teal-800">Invite code for someone joining this household: <span className="select-all font-mono text-base font-bold tracking-widest">{household.invite_code}</span></p>
+          <p className="mt-1 text-xs text-teal-700">Only share it with people who should see and change everything here.</p>
+          <button onClick={onSignOut} className={`${btn} mt-3 w-full border-2 border-slate-300 bg-white`}>Sign out on this phone</button>
+        </div>
+      )}
       <button onClick={onOpenLists} className={`${btn} mb-6 w-full border-2 border-slate-900 bg-white py-4`}>
         <ClipboardList size={16} /> Rooms, bags and packers
       </button>
