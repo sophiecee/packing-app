@@ -1,4 +1,4 @@
-b33 Holiday Packing
+Holiday Packing
 
 A private web app for two parents to pack for family trips together, in real time, from two phones.
 
@@ -288,3 +288,27 @@ With AI on, one short request reviews that list for this trip and suggests:
 • jobs to drop, and new jobs (unticked)
 
 If the AI fails, you still get the past trip's list unchanged. Extra questions: what the accommodation provides, who's going, and plans or anything unusual. These are saved in the trip notes. No database changes are needed.
+
+Accounts and households (b37)
+
+From b37 the app needs you to sign in. Each household's trips, items, jobs, contacts, photos and settings can be seen and changed only by people in that household. Supabase enforces this with Row Level Security, so the key typed into Settings no longer gives access to anything by itself. Demo mode, which stores everything on one phone with no account, still works.
+
+Switching over: do it in this order
+
+1. Supabase → Authentication → URL Configuration. Set the Site URL to https://sophiecee.github.io/packing-app/ and add the same address under Redirect URLs. Without this, the emailed sign-in and confirmation links go to the wrong place.
+2. Supabase → SQL Editor → run step1-prepare.sql. It makes a backup copy of every table (in a backup_b37 schema), adds households, and adds a household column to every table. Check that the counts it prints match. b36 keeps working exactly as before after this step.
+3. Upload b37 (rename index-b37.html to index.html). Open it, Create an account (or use the emailed link), confirm your email, then Start household. Don't tick the example trip.
+4. Open step2-lock.sql, put your email on the marked line and run it. It gives all existing data to your household and locks every table. It finishes with a check that should show 0 unclaimed items and one "household members" rule per table.
+5. On E's phone: open b37, create an account, then Join with the invite code from your Settings.
+
+After step 4, any phone still on b36 sees nothing, so switch both phones to b37. Don't let anyone else sign up before step 4. Until then, everyone signed in can see everything.
+
+If it goes wrong: undo-step2.sql reopens the tables so b36 works again, and nothing is deleted. The untouched copy of all your data is in the backup_b37 schema.
+
+Someone new (e.g. a relative)
+
+They open the same address, create an account and Start household. They can tick "Add an example trip to explore" if they like. Their household is empty and completely separate from yours. They can paste in their old lists with Add → Paste in a whole list, or with the Paste a list box on the new-trip form.
+
+Edit trip setup (b37)
+
+History (the clock icon) → Edit trip setup / add suggestions reopens the new-trip form with that trip's answers. "Just save the details" only updates them. The other buttons offer additions only, as a ticked review, and never remove anything already on the trip. The new Paste a list box (on new and existing trips) matches each line to your library and marks anything new.
